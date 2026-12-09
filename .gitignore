@@ -70,6 +70,11 @@ buck-out/
 # testing
 /coverage
 
+# relay 的设备凭据（token）状态文件，等价于长期访问凭证，绝不能提交。
+# 默认路径是 relay 启动目录下的 relay-state.json；后面的通配是原子写入的临时文件。
+relay-state.json
+relay-state.json.*.tmp
+
 # 本地临时提交信息文件（用 `git commit -F <file>` 传多行信息时产生）。
 # 之所以要忽略：`git add -A` 会把它们一并提交进去，本项目已经发生过一次。
 /.commitmsg*
