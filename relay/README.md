@@ -67,17 +67,19 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 启动后：
 
 ```
-any-listen relay 1.0.0 已启动
+any-listen relay 1.1.0 已启动
   监听：http://本机所有地址:8099
   上游：http://127.0.0.1:8080
   令牌：已配置
+  设备凭据：/path/to/relay-state.json
+  设备 ID：首次启动，握手后生成并写入设备凭据文件
 ```
 
 自检：
 
 ```bash
 curl -H 'Authorization: Bearer 你的令牌' http://127.0.0.1:8099/healthz
-# {"ok":true,"connected":true,"state":"connected","serverId":"…","lastError":"","relayVersion":"1.0.0"}
+# {"ok":true,"connected":true,"state":"connected","serverId":"…","clientId":"…","lastError":"","relayVersion":"1.1.0"}
 ```
 
 ### 在 App 里填写
@@ -97,6 +99,24 @@ curl -H 'Authorization: Bearer 你的令牌' http://127.0.0.1:8099/healthz
 > 手机与 relay 不在同一局域网时，请用 HTTPS 暴露 relay（见下文），
 > 否则令牌会以明文经过公网。
 
+## 设备 ID 固定（不再每次重启多一条设备）
+
+any-listen 的 `clientId` 是**服务端在每次握手时随机生成**的，客户端无法指定；它的「登录设备」列表就按这个 ID 记录。中转如果每次重启都重新握手，any-listen 里就会不断出现新设备，旧设备变成再也不会在线的幽灵记录。
+
+修复方式不是伪造 ID，而是**把 token 存下来复用**：token 里就带着 `clientId`，且没有过期时间；服务端只校验 token 里的 clientId 还在 `clientInfo` 列表里。所以：
+
+- 第一次启动：转中正常握手，把 token 写入 `STATE_FILE`（默认 `./relay-state.json`）；
+- 之后重启：直接复用保存的 token，不重新握手 → any-listen 只更新这条设备的 `lastActive`/IP，**不会再新增记录**；
+- 只有在以下情况才会换设备 ID（无法避免）：
+  - 删除了 `STATE_FILE`，或文件不可写；
+  - 修改了 `ANYLISTEN_URL`（视为换服务器，旧 token 不会发给新服务器）；
+  - 在 any-listen 的设备列表里手动移除了这台设备，或服务端数据被重置；
+  - 连续 3 次用旧 token 连不上（中转会自动重新握手）。
+
+`/healthz` 里的 `clientId` 字段和启动日志里的 `设备 ID：…` 都可以用来确认 ID 没有变。
+
+> 升级前已经产生的历史设备记录不会自动清理，可以在 any-listen 的「登录设备」里手动删掉。
+
 ## 配置项
 
 | 环境变量 | 默认值 | 说明 |
@@ -106,12 +126,13 @@ curl -H 'Authorization: Bearer 你的令牌' http://127.0.0.1:8099/healthz
 | `RELAY_TOKEN` | 空 | 手机访问 relay 的令牌；监听非回环地址时必填 |
 | `HOST` | `127.0.0.1` | 监听地址；要让手机访问就设 `0.0.0.0` |
 | `PORT` | `8099` | 监听端口 |
+| `STATE_FILE` | `./relay-state.json` | 设备凭据（token）保存路径；设为空字符串可禁用持久化 |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` / `silent` |
 | `RPC_TIMEOUT_MS` | `22000` | 单次上游 RPC 的总超时 |
 | `WAIT_FOR_READY_MS` | `10000` | 后端断开时请求排队等重连的上限 |
 
 也支持同名命令行参数：`--server=`、`--password=`、`--token=`、`--host=`、
-`--port=`、`--log-level=`。命令行优先于环境变量。
+`--port=`、`--log-level=`、`--state-file=`。命令行优先于环境变量。
 
 ## systemd
 
@@ -125,6 +146,10 @@ Wants=network-online.target
 [Service]
 User=anylisten
 EnvironmentFile=/etc/any-listen-relay.env
+# systemd 会创建 /var/lib/any-listen-relay 并交给 User；设备凭据存在这里，
+# 重启/升级服务不会让 any-listen 多出一条新设备。
+StateDirectory=any-listen-relay
+Environment=STATE_FILE=/var/lib/any-listen-relay/state.json
 ExecStart=/usr/bin/node /opt/any-listen-relay/relay.mjs
 Restart=always
 RestartSec=3
@@ -142,6 +167,8 @@ ANYLISTEN_PASSWORD=...
 RELAY_TOKEN=...
 HOST=0.0.0.0
 PORT=8099
+# STATE_FILE 由上面的 StateDirectory 指定；只有想换位置时才在这里覆盖。
+# STATE_FILE=/var/lib/any-listen-relay/state.json
 ```
 
 ## Docker
@@ -151,6 +178,7 @@ cd relay
 docker build -t any-listen-relay .
 docker run -d --name any-listen-relay --restart unless-stopped \
   -p 8099:8099 \
+  -v any-listen-relay-data:/data \
   -e ANYLISTEN_URL=http://host.docker.internal:8080 \
   -e ANYLISTEN_PASSWORD='...' \
   -e RELAY_TOKEN='...' \
@@ -158,9 +186,13 @@ docker run -d --name any-listen-relay --restart unless-stopped \
   any-listen-relay
 ```
 
+镜像里 `STATE_FILE=/data/relay-state.json`。**必须给 `/data` 挂卷**，否则容器重建后
+设备凭据丢失，any-listen 里会多出一条新设备；测试时也不要随手 `docker rm` 掉这个卷。
+
 Linux 上 `host.docker.internal` 需要 `--add-host=host.docker.internal:host-gateway`，
 或者让容器直接使用宿主网络（`--network host`，此时 `ANYLISTEN_URL=http://127.0.0.1:8080`）。
-也可以直接 `docker compose up -d` 使用同目录的 `docker-compose.yml`。
+也可以直接 `docker compose up -d` 使用同目录的 `docker-compose.yml`（已配置命名卷
+`relay-state`；`docker compose down -v` 会连同设备凭据一起删掉）。
 
 ## 反向代理（TLS）
 
@@ -194,6 +226,9 @@ App 里的中转地址就填 `https://relay.example.com`。
 - 监听非回环地址时**必须**设置 `RELAY_TOKEN`；relay 会拒绝启动，避免把曲库裸奔在公网。
 - 令牌用 `Authorization: Bearer` 传递；relay 用常量时间比较（先各自 sha256）。
 - `ANYLISTEN_PASSWORD` 只用于 relay 向 any-listen 握手，不会下发给手机。
+- `STATE_FILE` 里的 token 等价于一张长期访问凭证（能读写曲库）。relay 以 `0600`
+  创建它，请和密码同等对待：不要提交到 git、不要放进公开备份、不要给其他用户读权限。
+  想彻底禁用持久化（接受每次重启换设备 ID）就把 `STATE_FILE` 设为空字符串。
 - 公网访问请务必套 TLS；relay 本身不带 TLS。
 - 不要把 relay 端口暴露给不可信网络：拿到令牌就等于拿到你的 any-listen 读写权限。
 
@@ -204,10 +239,11 @@ App 里的中转地址就填 `https://relay.example.com`。
 ```json
 {
   "ok": true,
-  "relayVersion": "1.0.0",
+  "relayVersion": "1.1.0",
   "state": "connected",
   "connected": true,
   "serverId": "…",
+  "clientId": "…",
   "lastError": "",
   "reconnectAttempt": 0,
   "pending": 0,
@@ -262,6 +298,8 @@ App 里的中转地址就填 `https://relay.example.com`。
 - token 无过期时间；连续 3 次建连失败才会重新握手（服务端换了 tokenSecret 时自愈）。
 - 401（密码错）不自动重试，避免把服务端的「10 次失败封 IP」打满；403 每 5 分钟重试。
 - 单次 RPC 超时、未连接排队、重连退避（0.5s 起，上限 30s）。
+- 握手得到的 token 写入 `STATE_FILE`（0600），重启直接复用；设备 ID 就是 token
+  里的 `clientId`，所以不会因为重启而新增设备。连续 3 次建连失败才重新握手。
 
 ## 故障排查
 
@@ -271,6 +309,8 @@ App 里的中转地址就填 `https://relay.example.com`。
 | `/healthz` 里 `state=auth-failed` | `ANYLISTEN_PASSWORD` 错；改正后**重启 relay**（401 不自动重试） |
 | `/healthz` 里 `lastError` 是 `IP 已被 any-listen 封禁` | 连续密码错误导致 IP 被封；重启 any-listen 或等待 |
 | `connected:false`、`lastError` 是 `握手请求失败` | relay 到 `ANYLISTEN_URL` 不通；先在 relay 机器上 `curl` 它 |
+| 每次重启 any-listen 里都多一条新设备 | 检查启动日志的「设备凭据」：`STATE_FILE` 为空、目录不可写（日志有 `[state] ... 失败`）、Docker 没给 `/data` 挂卷，或改了 `ANYLISTEN_URL`。修好后 `/healthz` 的 `clientId` 会保持稳定 |
+| 想主动换一个设备 ID | 停 relay，删除 `STATE_FILE`，再启动；any-listen 里的旧设备可手动移除 |
 | 能读歌单但音频一直缓冲 | 音频不走 relay；检查手机能否访问 App 里配置的「服务器地址」 |
 | 后台切换网络后第一次取址慢一两秒 | relay 在后端重连，HTTP 请求会排队；属于预期 |
 

@@ -21,9 +21,11 @@
  * 更多说明见同目录 README.md。
  */
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { AnyListenBackend } from './lib/backend.mjs'
 import { createRelayServer } from './lib/http.mjs'
+import { createStateStore } from './lib/state.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 
@@ -80,6 +82,8 @@ const USAGE = `any-listen relay ${pkg.version}
   LOG_LEVEL            debug | info | warn | error | silent，默认 info
   RPC_TIMEOUT_MS       单次上游调用的超时，默认 22000
   WAIT_FOR_READY_MS    后端断开时请求排队等重连的上限，默认 10000
+  STATE_FILE           设备凭据（token）的保存路径，默认 ./relay-state.json；
+                       设为空字符串可禁用持久化（每次重启都会生成新设备 ID）
 
 命令行参数（覆盖环境变量）：
   --server=http://127.0.0.1:8080
@@ -88,6 +92,7 @@ const USAGE = `any-listen relay ${pkg.version}
   --host=127.0.0.1
   --port=8099
   --log-level=info
+  --state-file=./relay-state.json
 `
 
 function isLoopbackHost(host) {
@@ -131,6 +136,9 @@ function main() {
   const logLevel = args['log-level'] ?? process.env.LOG_LEVEL ?? 'info'
   const rpcTimeoutMs = Number(process.env.RPC_TIMEOUT_MS ?? 22_000)
   const waitForReadyMs = Number(process.env.WAIT_FOR_READY_MS ?? 10_000)
+  const stateFileArg = args['state-file'] ?? process.env.STATE_FILE
+  // 默认把凭据放在启动目录；显式设为空字符串则禁用。
+  const stateFile = stateFileArg === undefined ? join(process.cwd(), 'relay-state.json') : stateFileArg
   const log = createLogger(logLevel)
 
   if (!serverUrl) {
@@ -161,9 +169,15 @@ function main() {
     log.warn('未设置 RELAY_TOKEN：只监听本机，App 的令牌留空即可。')
   }
 
+  const stateStore = createStateStore(stateFile, { logger: log })
+  if (!stateStore) {
+    log.warn('STATE_FILE 为空：未启用设备凭据持久化，每次重启都会在 any-listen 生成新的设备 ID。')
+  }
+
   const backend = new AnyListenBackend({
     serverUrl,
     password,
+    stateStore,
     logger: log,
     onStateChange: (state, detail) => {
       log.debug(`[state] ${state}${detail ? `：${detail}` : ''}`)
@@ -191,6 +205,14 @@ function main() {
     log.info(`  监听：http://${displayHost}:${port}`)
     log.info(`  上游：${serverUrl}`)
     log.info(`  令牌：${token ? '已配置' : '未配置（仅本机）'}`)
+    if (stateStore) {
+      log.info(`  设备凭据：${stateStore.filePath}`)
+      const { clientId } = backend.health()
+      if (clientId) log.info(`  设备 ID：${clientId}（复用已保存的凭据，重启不会新增设备）`)
+      else log.info('  设备 ID：首次启动，握手后生成并写入设备凭据文件')
+    } else {
+      log.info('  设备凭据：未持久化（重启会生成新的设备 ID）')
+    }
     log.info('按 Ctrl+C 退出。')
   })
 

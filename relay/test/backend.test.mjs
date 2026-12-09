@@ -81,7 +81,11 @@ function makeFetch({ token = 'tok', serverId = 'sid', status = 200 } = {}) {
 }
 
 function makeBackend(overrides = {}) {
-  const fetch = makeFetch()
+  const fetch = makeFetch({
+    token: overrides.token ?? 'tok',
+    serverId: overrides.serverId ?? 'sid',
+    status: overrides.fetchStatus ?? 200,
+  })
   const backend = new AnyListenBackend({
     serverUrl: 'http://127.0.0.1:8080',
     password: 'pw',
@@ -109,6 +113,25 @@ async function waitFor(predicate, timeout = 1_000, label = 'condition') {
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+/** 造一个带 clientId 的 JWT；中转只读 payload，不验签。 */
+function makeJwt(clientId, timestamp = 1) {
+  const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url')
+  return `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ clientId, timestamp })}.sig`
+}
+
+/** 内存版状态存储，行为与 createStateStore 一致：load 同步、save 抛错即失败。 */
+function memoryStore(initial = null) {
+  return {
+    data: initial,
+    load() {
+      return this.data
+    },
+    save(next) {
+      this.data = { ...next }
+    },
+  }
+}
 
 function framesOf(ws) {
   return ws.sent.map((raw) => JSON.parse(raw))
@@ -289,4 +312,85 @@ test('stop() 会拒绝排队中的调用并清理定时器', async (t) => {
   backend.stop()
   await assert.rejects(pending, /已停止/)
   assert.equal(backend.health().queued, 0)
+})
+
+test('握手后保存 token；重启复用同一 token，设备 ID 不变', async (t) => {
+  FakeWebSocket.reset()
+  const token = makeJwt('stable-client-id')
+  const store = memoryStore()
+  const first = makeBackend({ token, stateStore: store })
+  t.after(() => first.backend.stop())
+
+  first.backend.start()
+  await waitFor(() => FakeWebSocket.instances.length === 1, 1_000, '第一次 WS')
+  FakeWebSocket.instances[0].open()
+  await waitFor(() => first.backend.connected, 1_000, '第一次连接')
+  await tick()
+
+  assert.equal(first.backend.health().clientId, 'stable-client-id')
+  assert.equal(store.data.token, token, '握手后应立即保存 token')
+  assert.equal(store.data.serverUrl, 'http://127.0.0.1:8080')
+  first.backend.stop()
+
+  FakeWebSocket.reset()
+  const second = makeBackend({ token: makeJwt('should-not-be-used'), stateStore: store })
+  t.after(() => second.backend.stop())
+  second.backend.start()
+  await waitFor(() => FakeWebSocket.instances.length === 1, 1_000, '第二次 WS')
+
+  assert.equal(
+    second.fetch.calls.filter((call) => call.url.endsWith('/api/ipc/ah')).length,
+    0,
+    '有保存的 token 时不应重新握手',
+  )
+  assert.ok(FakeWebSocket.instances[0].url.includes(`m=${encodeURIComponent(token)}`))
+  assert.equal(second.backend.health().clientId, 'stable-client-id')
+  assert.equal(store.data.token, token)
+})
+
+test('保存的凭据属于其他服务器时忽略，重新握手并覆盖状态', async (t) => {
+  FakeWebSocket.reset()
+  const store = memoryStore({
+    token: makeJwt('old-client-id'),
+    serverId: 'old-server',
+    serverUrl: 'http://other-host:8080',
+  })
+  const fresh = makeJwt('fresh-client-id')
+  const { backend, fetch } = makeBackend({ token: fresh, stateStore: store })
+  t.after(() => backend.stop())
+
+  backend.start()
+  await waitFor(() => FakeWebSocket.instances.length === 1, 1_000, 'WS 建立')
+
+  assert.equal(fetch.calls.filter((call) => call.url.endsWith('/api/ipc/ah')).length, 1)
+  assert.equal(backend.health().clientId, 'fresh-client-id')
+  assert.equal(store.data.token, fresh)
+  assert.equal(store.data.serverUrl, 'http://127.0.0.1:8080')
+})
+
+test('保存的 token 连续三次连不上时重新握手，并更新状态文件', async (t) => {
+  FakeWebSocket.reset()
+  const fresh = makeJwt('fresh-client-id')
+  const store = memoryStore({
+    token: 'stale-token',
+    serverId: 'old-server',
+    serverUrl: 'http://127.0.0.1:8080',
+  })
+  const { backend, fetch } = makeBackend({ token: fresh, stateStore: store })
+  t.after(() => backend.stop())
+
+  backend.start()
+  for (let i = 0; i < 3; i++) {
+    await waitFor(() => FakeWebSocket.instances.length >= i + 1, 1_000, `第 ${i + 1} 次 WS`)
+    FakeWebSocket.instances[i].serverClose(1006)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+
+  await waitFor(
+    () => fetch.calls.some((call) => call.url.endsWith('/api/ipc/ah')),
+    2_000,
+    '重新握手',
+  )
+  await waitFor(() => store.data?.token === fresh, 2_000, '状态文件更新')
+  assert.equal(backend.health().clientId, 'fresh-client-id')
 })

@@ -16,3 +16,10 @@ services:
       - "8099:8099"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # 设备凭据（token）必须跨容器重建保留，否则 any-listen 里每次重建
+    # 都会多一条新设备。不要删这个卷，除非确实想换一个设备 ID。
+    volumes:
+      - relay-state:/data
+
+volumes:
+  relay-state:

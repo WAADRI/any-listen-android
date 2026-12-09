@@ -6,6 +6,10 @@ Wants=network-online.target
 [Service]
 User=anylisten
 EnvironmentFile=/etc/any-listen-relay.env
+# systemd 会创建 /var/lib/any-listen-relay 并交给 User；设备凭据存在这里，
+# 重启/升级服务不会让 any-listen 多出一条新设备。
+StateDirectory=any-listen-relay
+Environment=STATE_FILE=/var/lib/any-listen-relay/state.json
 ExecStart=/usr/bin/node /opt/any-listen-relay/relay.mjs
 Restart=always
 RestartSec=3

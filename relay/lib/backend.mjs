@@ -34,6 +34,7 @@ import {
   StoppedError,
   errorText,
 } from './errors.mjs'
+import { clientIdOf } from './token.mjs'
 
 const WS_OPEN = 1
 
@@ -51,6 +52,8 @@ export class AnyListenBackend {
   #state = 'idle'
   #token = null
   #serverId = ''
+  #clientId = ''
+  #stateStore = null
   #lastError = ''
   #pending = new Map()
   #queue = []
@@ -97,6 +100,24 @@ export class AnyListenBackend {
       throw new TypeError('当前运行环境没有 WebSocket（需要 Node 22+）')
     }
     this.#log = options.logger ?? silentLogger
+    this.#stateStore = options.stateStore ?? null
+
+    // 设备 ID 固定：token 就是 any-listen 用来识别「同一台设备」的凭据。
+    // 只要沿用上次握手得到的 token，重启后 any-listen 只会更新这条设备的
+    // lastActive/IP，而不会再新增一条记录。
+    const saved = this.#stateStore?.load?.()
+    if (saved?.token) {
+      const savedServerUrl = normalizeServerUrl(saved.serverUrl)
+      if (savedServerUrl && savedServerUrl !== this.#opts.serverUrl) {
+        // 换了上游就不该把旧服务器的 token 发过去；重新握手，设备 ID 会变一次。
+        this.#log.warn(`[state] 保存的设备凭据属于 ${savedServerUrl}，与当前上游不一致，忽略`)
+      } else {
+        this.#token = saved.token
+        this.#serverId = saved.serverId ?? ''
+        this.#clientId = clientIdOf(saved.token)
+        this.#log.info(`[auth] 复用已保存的设备凭据（clientId=${shortClientId(this.#clientId)}）`)
+      }
+    }
   }
 
   get state() {
@@ -107,12 +128,13 @@ export class AnyListenBackend {
     return this.#state === 'connected' && this.#isOpen()
   }
 
-  /** 供 /healthz 使用：不包含任何密码/token。 */
+  /** 供 /healthz 使用：不包含密码/token。 */
   health() {
     return {
       state: this.#state,
       connected: this.connected,
       serverId: this.#serverId,
+      clientId: this.#clientId,
       lastError: this.#lastError,
       reconnectAttempt: this.#reconnectAttempt,
       pending: this.#pending.size,
@@ -269,7 +291,11 @@ export class AnyListenBackend {
       this.#connectFailures += 1
       // token 本身没有过期时间；但如果连续连不上（服务端换了 tokenSecret /
       // 会话被移除），下一次就重新握手，避免一直拿旧 token 撞墙。
-      if (this.#connectFailures >= 3) this.#token = null
+      if (this.#connectFailures >= 3 && this.#token) {
+        this.#log.warn('[auth] 保存的设备凭据可能已失效，改为重新握手')
+        this.#token = null
+        this.#clientId = ''
+      }
       this.#scheduleReconnect()
     }
   }
@@ -395,9 +421,29 @@ export class AnyListenBackend {
     }
 
     this.#token = token
+    this.#clientId = clientIdOf(token)
     this.#connectFailures = 0
-    this.#log.info('[auth] 握手成功')
+    this.#log.info(`[auth] 握手成功${this.#clientId ? `（clientId=${shortClientId(this.#clientId)}）` : ''}`)
+
+    // token 先落盘，再取 serverId：serverId 的 HTTP 请求即使失败/超时，
+    // 也不能让「设备 ID 已经固定」这件事丢失。
+    this.#persistState()
     await this.#fetchServerId(base)
+    if (this.#serverId) this.#persistState()
+  }
+
+  /** 把当前 token 写回状态文件。失败只告警：中转本身仍可用，只是重启会换设备 ID。 */
+  #persistState() {
+    if (!this.#stateStore || !this.#token) return
+    try {
+      this.#stateStore.save({
+        token: this.#token,
+        serverId: this.#serverId,
+        serverUrl: this.#opts.serverUrl,
+      })
+    } catch (err) {
+      this.#log.warn(`[state] 保存设备凭据失败（重启后会生成新的设备 ID）：${errorText(err)}`)
+    }
   }
 
   async #fetchServerId(base) {
@@ -559,4 +605,9 @@ export class AnyListenBackend {
 /** 日志里带上 socket 地址时不要把 token 打出来。 */
 function safeSocketUrl(url) {
   return String(url).replace(/([?&]m=)[^&]+/, '$1***')
+}
+
+/** clientId 是 UUID；日志里只显示前 8 位，足够辨认又不至于刷屏。 */
+function shortClientId(clientId) {
+  return clientId ? `${clientId.slice(0, 8)}…` : 'unknown'
 }
